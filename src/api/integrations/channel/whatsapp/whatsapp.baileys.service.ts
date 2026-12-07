@@ -261,6 +261,7 @@ export class BaileysStartupService extends ChannelStartupService {
   private readonly userDevicesCache: CacheStore = new NodeCache({ stdTTL: 300000, useClones: false });
   private endSession = false;
   private isDeleting = false; // Flag to prevent reconnection during deletion
+  private socketWatchdog?: NodeJS.Timeout;
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private eventProcessingQueue: Promise<void> = Promise.resolve();
   private _lastStream515At = 0;
@@ -386,6 +387,42 @@ export class BaileysStartupService extends ChannelStartupService {
       base64: this.instance.qrcode?.base64,
       count: this.instance.qrcode?.count,
     };
+  }
+
+  // Safety net for a lost 'close' event, whatever the cause: the instance reports 'open' while its
+  // socket is dead, so every send fails with "Connection Closed" until someone restarts it.
+  private startSocketWatchdog() {
+    clearInterval(this.socketWatchdog);
+    let deadChecks = 0;
+
+    this.socketWatchdog = setInterval(() => {
+      if (this.isDeleting) return clearInterval(this.socketWatchdog);
+
+      const ws = this.client?.ws;
+      const isDead = !this.endSession && this.stateConnection.state === 'open' && (ws?.isClosed || ws?.isClosing);
+      // Two checks in a row, so a close that is still being processed is left alone.
+      deadChecks = isDead ? deadChecks + 1 : 0;
+      if (deadChecks < 2) return;
+
+      deadChecks = 0;
+      this.logger.warn('Socket is closed but instance is marked open, reconnecting');
+      this.stateConnection = { state: 'close', statusReason: DisconnectReason.connectionClosed };
+      this.scheduleReconnect(0);
+    }, 30000);
+  }
+
+  private scheduleReconnect(delayMs: number) {
+    setTimeout(async () => {
+      if (this.isDeleting || this.endSession) return;
+
+      try {
+        await this.connectToWhatsapp(this.phoneNumber);
+      } catch (error) {
+        // No socket was created, so no further 'close' event will arrive to trigger another attempt.
+        this.logger.error(`Reconnection failed, retrying in 10 seconds: ${error}`);
+        this.scheduleReconnect(10000);
+      }
+    }, delayMs);
   }
 
   private async connectionUpdate({ qr, connection, lastDisconnect }: Partial<ConnectionState>) {
@@ -531,9 +568,7 @@ export class BaileysStartupService extends ChannelStartupService {
         // Delay before reconnection to prevent rapid reconnection loops (longer after a timeout)
         const reconnectDelayMs = statusCode === DisconnectReason.timedOut ? 10000 : 3000;
         this.logger.info(`Reconnecting in ${reconnectDelayMs / 1000} seconds...`);
-        setTimeout(async () => {
-          await this.connectToWhatsapp(this.phoneNumber);
-        }, reconnectDelayMs);
+        this.scheduleReconnect(reconnectDelayMs);
       } else {
         this.logger.info(`Skipping reconnection for status code ${statusCode} (code is in codesToNotReconnect list)`);
         this.sendDataWebhook(Events.STATUS_INSTANCE, {
@@ -833,6 +868,8 @@ export class BaileysStartupService extends ChannelStartupService {
     });
 
     this.phoneNumber = number;
+
+    this.startSocketWatchdog();
 
     return this.client;
   }
@@ -2112,6 +2149,16 @@ export class BaileysStartupService extends ChannelStartupService {
       this.eventProcessingQueue = this.eventProcessingQueue.then(async () => {
         try {
           if (!this.endSession) {
+            // These two must run before any database query: if the query throws (e.g. a DNS blip),
+            // the rest of the batch is dropped, and a lost 'close' leaves a dead socket marked 'open'.
+            if (events['connection.update']) {
+              this.connectionUpdate(events['connection.update']);
+            }
+
+            if (events['creds.update']) {
+              this.instance.authState.saveCreds();
+            }
+
             const database = this.configService.get<Database>('DATABASE');
             const settings = await this.findSettings();
 
@@ -2132,14 +2179,6 @@ export class BaileysStartupService extends ChannelStartupService {
               }
 
               this.sendDataWebhook(Events.CALL, call);
-            }
-
-            if (events['connection.update']) {
-              this.connectionUpdate(events['connection.update']);
-            }
-
-            if (events['creds.update']) {
-              this.instance.authState.saveCreds();
             }
 
             if (events['messaging-history.set']) {
