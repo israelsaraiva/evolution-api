@@ -713,6 +713,18 @@ export class BaileysStartupService extends ChannelStartupService {
     }
   }
 
+  // A retry must resend the original content or nothing: getMessage() falls back
+  // to an empty text, which would reach the recipient as a blank message.
+  private async getMessageForRetry(key: proto.IMessageKey) {
+    const stored = (await this.getMessage(key, true)) as any;
+
+    if (!stored?.message || stored.status === 'DELETED' || stored.key?.deleted) {
+      return undefined;
+    }
+
+    return (await this.getMessage(key)) as proto.IMessage;
+  }
+
   private async defineAuthState() {
     const db = this.configService.get<Database>('DATABASE');
     const cache = this.configService.get<CacheConf>('CACHE');
@@ -803,7 +815,7 @@ export class BaileysStartupService extends ChannelStartupService {
       },
       msgRetryCounterCache: this.msgRetryCounterCache,
       generateHighQualityLinkPreview: true,
-      getMessage: async (key) => (await this.getMessage(key)) as Promise<proto.IMessage>,
+      getMessage: (key) => this.getMessageForRetry(key),
       // Removido browserOptions para usar Multi-Device nativo (não WebClient)
       markOnlineOnConnect: this.localSettings.alwaysOnline,
       retryRequestDelayMs: 350,
@@ -859,6 +871,14 @@ export class BaileysStartupService extends ChannelStartupService {
       console.log('CB:ack,class:call', packet);
       const payload = { event: 'CB:ack,class:call', packet: packet };
       this.sendDataWebhook(Events.CALL, payload, true, ['websocket']);
+    });
+
+    // Baileys has no handler for top-level <status> stanzas. Left unacked, WhatsApp
+    // drops the stream about every 50 minutes (WhiskeySockets/Baileys#2858).
+    this.client.ws.on('CB:status', (node) => {
+      this.client
+        .sendMessageAck(node)
+        .catch((error) => this.logger.warn(`Failed to ack status stanza: ${error?.message}`));
     });
 
     this.client.ws.on('CB:stream:error', (node: { attrs?: { code?: string | number } }) => {
@@ -1374,6 +1394,10 @@ export class BaileysStartupService extends ChannelStartupService {
                   message: editedMessage.editedMessage as any,
                   messageTimestamp: editedMessageTimestamp,
                   status: 'EDITED',
+                  // A revoke arrives on this path too; flag it so retries never resend it.
+                  ...(editedMessage.type === proto.Message.ProtocolMessage.Type.REVOKE && {
+                    key: { ...(oldMessage as any).key, deleted: true },
+                  }),
                 },
               });
               await this.prismaRepository.messageUpdate.create({

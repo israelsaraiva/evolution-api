@@ -29,6 +29,14 @@ import cors from 'cors';
 import express, { json, NextFunction, Request, Response, urlencoded } from 'express';
 import { join } from 'path';
 
+// libsignal prints whole sessions, private keys included, straight to the console.
+for (const method of ['info', 'warn'] as const) {
+  const original = console[method].bind(console);
+  console[method] = (...args: unknown[]) => {
+    original(...args.filter((arg: any) => arg?.constructor?.name !== 'SessionEntry'));
+  };
+}
+
 async function initWA() {
   await waMonitor.loadInstance();
 }
