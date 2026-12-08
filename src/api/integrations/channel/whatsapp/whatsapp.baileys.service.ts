@@ -713,18 +713,6 @@ export class BaileysStartupService extends ChannelStartupService {
     }
   }
 
-  // A retry must resend the original content or nothing: getMessage() falls back
-  // to an empty text, which would reach the recipient as a blank message.
-  private async getMessageForRetry(key: proto.IMessageKey) {
-    const stored = (await this.getMessage(key, true)) as any;
-
-    if (!stored?.message || stored.status === 'DELETED' || stored.key?.deleted) {
-      return undefined;
-    }
-
-    return (await this.getMessage(key)) as proto.IMessage;
-  }
-
   private async defineAuthState() {
     const db = this.configService.get<Database>('DATABASE');
     const cache = this.configService.get<CacheConf>('CACHE');
@@ -815,7 +803,7 @@ export class BaileysStartupService extends ChannelStartupService {
       },
       msgRetryCounterCache: this.msgRetryCounterCache,
       generateHighQualityLinkPreview: true,
-      getMessage: (key) => this.getMessageForRetry(key),
+      getMessage: async (key) => (await this.getMessage(key)) as Promise<proto.IMessage>,
       // Removido browserOptions para usar Multi-Device nativo (não WebClient)
       markOnlineOnConnect: this.localSettings.alwaysOnline,
       retryRequestDelayMs: 350,
@@ -1394,10 +1382,6 @@ export class BaileysStartupService extends ChannelStartupService {
                   message: editedMessage.editedMessage as any,
                   messageTimestamp: editedMessageTimestamp,
                   status: 'EDITED',
-                  // A revoke arrives on this path too; flag it so retries never resend it.
-                  ...(editedMessage.type === proto.Message.ProtocolMessage.Type.REVOKE && {
-                    key: { ...(oldMessage as any).key, deleted: true },
-                  }),
                 },
               });
               await this.prismaRepository.messageUpdate.create({
